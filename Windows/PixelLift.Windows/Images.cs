@@ -38,47 +38,54 @@ internal static class Images
         return OrientedSize(frame.PixelWidth, frame.PixelHeight, TiffOrigin(frame)).At(1);
     }
 
-    public static BitmapSource Preview(string path, bool fullResolution, long limit = SourceLimit)
+    public static BitmapSource Preview(string path, bool fullResolution, long limit = SourceLimit, PixelCrop? crop = null)
     {
         using var image = Decode(path, limit);
-        if (fullResolution || Math.Max(image.Width, image.Height) <= 1800) return ToBitmapSource(image);
-        var factor = 1800.0 / Math.Max(image.Width, image.Height);
-        using var scaled = Resize(image, new(Math.Max(1, (int)(image.Width * factor)), Math.Max(1, (int)(image.Height * factor))));
+        using var cropped = crop is PixelCrop selection ? CropIfNeeded(image, selection) : null;
+        var visible = cropped ?? image;
+        if (fullResolution || Math.Max(visible.Width, visible.Height) <= 1800) return ToBitmapSource(visible);
+        var factor = 1800.0 / Math.Max(visible.Width, visible.Height);
+        using var scaled = Resize(visible, new(Math.Max(1, (int)(visible.Width * factor)), Math.Max(1, (int)(visible.Height * factor))));
         return ToBitmapSource(scaled);
     }
 
-    public static void Upscale(string source, int scale, string output, CancellationToken cancellation)
+    public static void Upscale(string source, FramingPlan plan, string output, CancellationToken cancellation)
     {
         using var image = Decode(source, SourceLimit);
         cancellation.ThrowIfCancellationRequested();
-        using var scaled = Resize(image, new ImageSize(image.Width, image.Height).At(scale));
+        using var cropped = CropIfNeeded(image, plan.Crop);
+        var visible = cropped ?? image;
+        using var scaled = plan.Output == plan.Crop.Size ? null : Resize(visible, plan.Output);
         cancellation.ThrowIfCancellationRequested();
-        SavePng(scaled, output, ResultLimit);
+        SavePng(scaled ?? visible, output, ResultLimit);
     }
 
-    public static void PrepareCloudImage(string source, string normalized, CancellationToken cancellation)
+    public static void PrepareCloudImage(string source, PixelCrop crop, string normalized, CancellationToken cancellation)
     {
         using var image = Decode(source, CloudLimit);
         cancellation.ThrowIfCancellationRequested();
-        SavePng(image, normalized, CloudLimit);
+        using var cropped = CropIfNeeded(image, crop);
+        SavePng(cropped ?? image, normalized, CloudLimit);
     }
 
-    public static void NormalizeCloudResult(string path)
+    public static void FinishCloudResult(string path, ImageSize expected, ImageSize output)
     {
-        CheckFile(path, ResultLimit);
+        if (ReadSize(path, ResultLimit) != expected)
+            throw new InvalidOperationException("Replicate の結果が指定した倍率と一致しません。");
         using (var codec = SKCodec.Create(path))
-            if (codec is { EncodedFormat: SKEncodedImageFormat.Png, EncodedOrigin: SKEncodedOrigin.TopLeft }) return;
+            if (expected == output && codec is { EncodedFormat: SKEncodedImageFormat.Png, EncodedOrigin: SKEncodedOrigin.TopLeft }) return;
         var temporary = $"{path}.normalized";
         try
         {
             using var bitmap = Decode(path, ResultLimit);
-            SavePng(bitmap, temporary, ResultLimit);
+            using var scaled = expected == output ? null : Resize(bitmap, output);
+            SavePng(scaled ?? bitmap, temporary, ResultLimit);
             File.Move(temporary, path, overwrite: true);
         }
         finally { Storage.DeleteQuietly(temporary); }
     }
 
-    public static string Export(string source, string original, string directory, int scale, string format, int quality)
+    public static string Export(string source, string original, string directory, string sizeSuffix, string format, int quality)
     {
         var stem = Path.GetFileNameWithoutExtension(original);
         if (stem.Length > 150) stem = stem[..150];
@@ -117,7 +124,7 @@ internal static class Images
             for (var index = 1; index <= 10_000; index++)
             {
                 var suffix = index == 1 ? "" : $"_{index}";
-                var destination = Path.Combine(directory, $"{stem}_{scale}x{suffix}{extension}");
+                var destination = Path.Combine(directory, $"{stem}_{sizeSuffix}{suffix}{extension}");
                 try
                 {
                     File.Move(temporary, destination, overwrite: false);
@@ -222,6 +229,19 @@ internal static class Images
             canvas.DrawBitmap(bitmap, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest));
             return result;
         }
+    }
+
+    private static SKBitmap? CropIfNeeded(SKBitmap image, PixelCrop crop)
+    {
+        if (crop.IsFull(new ImageSize(image.Width, image.Height))) return null;
+        if (crop.X < 0 || crop.Y < 0 || crop.Width <= 0 || crop.Height <= 0
+            || crop.X + crop.Width > image.Width || crop.Y + crop.Height > image.Height)
+            throw new InvalidOperationException("元画像のサイズが変わりました。画像を追加し直してください。");
+        var result = new SKBitmap(crop.Width, crop.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var canvas = new SKCanvas(result);
+        canvas.Clear(SKColors.Transparent);
+        canvas.DrawBitmap(image, -crop.X, -crop.Y, new SKSamplingOptions(SKFilterMode.Nearest));
+        return result;
     }
 
     private static SKBitmap Resize(SKBitmap image, ImageSize size) =>

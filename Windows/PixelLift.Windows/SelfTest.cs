@@ -35,18 +35,41 @@ internal static class SelfTest
             foreach (var scale in new[] { 2, 4, 8 })
             {
                 var result = Path.Combine(directory, $"local-{scale}.png");
-                Images.Upscale(source, scale, result, CancellationToken.None);
+                Images.Upscale(source, Framing.Plan(new(12, 8), CropSelection.Full, new Preferences(Scale: scale)), result, CancellationToken.None);
                 Expect(Images.ReadSize(result) == new ImageSize(12 * scale, 8 * scale), $"local scale {scale}");
                 foreach (var format in new[] { "PNG", "JPEG", "TIFF" })
                 {
-                    var first = Images.Export(result, source, directory, scale, format, 92);
-                    var second = Images.Export(result, source, directory, scale, format, 92);
+                    var first = Images.Export(result, source, directory, $"{scale}x", format, 92);
+                    var second = Images.Export(result, source, directory, $"{scale}x", format, 92);
                     Expect(first != second && File.Exists(first) && File.Exists(second), $"non-destructive {format} export");
                     var preview = Images.Preview(first, true);
                     Expect(preview.PixelWidth == 12 * scale && preview.PixelHeight == 8 * scale, $"decode {format} export");
                 }
             }
             checkedResults.Add("2x/4x/8x local resize and non-destructive PNG/JPEG/TIFF export");
+
+            var crop = CropSelection.Between(0.25, 0.125, 1, 0.875);
+            var framing = Framing.Plan(new(12, 8), crop, new Preferences(Scale: 2, AspectRatio: "1:1"));
+            Expect(framing.Crop == new PixelCrop(4, 1, 6, 6) && framing.Output == new ImageSize(12, 12), "positioned square crop");
+            var fixedSize = Framing.Plan(new(12, 8), crop,
+                new Preferences(OutputPreset: Framing.Custom, CustomWidth: "48", CustomHeight: "60", AspectRatio: "16:9"));
+            Expect(fixedSize.Output == new ImageSize(48, 60) && fixedSize.Suffix == "48x60" && fixedSize.GetCloudScale() == 8, "exact size and cloud scaling");
+            Expect(Framing.Plan(new(1920, 1080), CropSelection.Full, new Preferences(OutputPreset: "vertical")).Output == new ImageSize(1080, 1920),
+                "vertical preset");
+            var croppedFile = Path.Combine(directory, "crop.png");
+            Images.Upscale(source, fixedSize, croppedFile, CancellationToken.None);
+            var noStretch = Images.Preview(croppedFile, true);
+            Expect(noStretch.PixelWidth == 48 && noStretch.PixelHeight == 60, "exact output file");
+            using (var bitmap = SKBitmap.Decode(croppedFile))
+                Expect(bitmap.GetPixel(0, 0) == SKColors.SeaGreen, "excluded pixels outside crop");
+            var cropExport = Images.Export(croppedFile, "crop.png", directory, fixedSize.Suffix, "PNG", 92);
+            Expect(Path.GetFileName(cropExport) == "crop_48x60.png", "pixel dimensions in file name");
+            var staged = Path.Combine(directory, "cloud-frame.png");
+            Images.PrepareCloudImage(source, fixedSize.Crop, staged, CancellationToken.None);
+            Expect(Images.ReadSize(staged) == fixedSize.Crop.Size, "cloud image is cropped before submission");
+            Images.FinishCloudResult(staged, fixedSize.Crop.Size, fixedSize.Output);
+            Expect(Images.ReadSize(staged) == fixedSize.Output, "cloud result conformed to exact size");
+            checkedResults.Add("manual crop, aspect ratio, fixed presets, exact dimensions, and cloud framing");
 
             var rotated = Path.Combine(directory, "rotated.jpg");
             using (var output = File.Create(rotated))
@@ -78,7 +101,7 @@ internal static class SelfTest
             {
                 var normalized = Path.Combine(directory, "normalized.png");
                 var result = Path.Combine(directory, "cloud.png");
-                Images.PrepareCloudImage(source, normalized, CancellationToken.None);
+                Images.PrepareCloudImage(source, new PixelCrop(0, 0, 12, 8), normalized, CancellationToken.None);
                 await new Replicate("fixture-token", http).UpscaleAsync(normalized, result, 2, false, _ => { }, CancellationToken.None);
                 Expect(Images.ReadSize(result) == new ImageSize(24, 16), "downloaded image");
             }

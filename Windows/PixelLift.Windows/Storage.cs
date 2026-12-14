@@ -6,7 +6,8 @@ using System.Text.Json;
 namespace PixelLift.Windows;
 
 internal sealed record Preferences(bool Cloud = false, int Scale = 2, bool EnhanceFaces = false,
-    string Format = "PNG", int JpegQuality = 92, string? ExportFolder = null);
+    string Format = "PNG", int JpegQuality = 92, string? ExportFolder = null,
+    string OutputPreset = Framing.ByScale, string AspectRatio = Framing.Free, string CustomWidth = "1920", string CustomHeight = "1080");
 
 internal sealed class Storage : IDisposable
 {
@@ -46,7 +47,11 @@ internal sealed class Storage : IDisposable
             {
                 Scale = stored.Scale is 2 or 4 or 8 ? stored.Scale : 2,
                 Format = stored.Format is "PNG" or "JPEG" or "TIFF" ? stored.Format : "PNG",
-                JpegQuality = Math.Clamp(stored.JpegQuality, 5, 100)
+                JpegQuality = Math.Clamp(stored.JpegQuality, 5, 100),
+                OutputPreset = Framing.Presets.Any(item => item.Id == stored.OutputPreset) ? stored.OutputPreset : Framing.ByScale,
+                AspectRatio = Framing.Ratios.Any(item => item.Id == stored.AspectRatio) ? stored.AspectRatio : Framing.Free,
+                CustomWidth = stored.CustomWidth ?? "1920",
+                CustomHeight = stored.CustomHeight ?? "1080"
             };
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return new(); }

@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -25,6 +26,9 @@ public partial class MainWindow : Window
     private bool closed;
     private string? statusOverride;
     private ImageSize? previewSize;
+    private bool editingCrop;
+    private Point? cropStart;
+    private CropSelection? cropDraft;
     private Row? Selected => FileList.SelectedItem as Row;
     private bool Busy => processing is not null || saving || adding;
 
@@ -36,6 +40,12 @@ public partial class MainWindow : Window
         FileList.ItemsSource = rows;
         Provider.ItemsSource = new[] { "ローカル補間（Mock）", "Replicate" };
         Scale.ItemsSource = new[] { "2倍", "4倍", "8倍" };
+        OutputPreset.ItemsSource = Framing.Presets;
+        AspectRatio.ItemsSource = Framing.Ratios;
+        OutputPreset.SelectedValue = settings.OutputPreset;
+        AspectRatio.SelectedValue = settings.AspectRatio;
+        CustomWidth.Text = settings.CustomWidth;
+        CustomHeight.Text = settings.CustomHeight;
         Format.ItemsSource = new[] { "PNG", "JPEG", "TIFF" };
         Zoom.ItemsSource = new[] { "全体表示", "100%", "200%", "400%" };
         Provider.SelectedIndex = settings.Cloud ? 1 : 0;
@@ -152,10 +162,15 @@ public partial class MainWindow : Window
             Scale = Scale.SelectedIndex switch { 1 => 4, 2 => 8, _ => 2 },
             EnhanceFaces = Enhance.IsChecked == true,
             Format = Format.SelectedItem as string ?? "PNG",
-            JpegQuality = (int)JpegQuality.Value
+            JpegQuality = (int)JpegQuality.Value,
+            OutputPreset = OutputPreset.SelectedValue as string ?? Framing.ByScale,
+            AspectRatio = AspectRatio.SelectedValue as string ?? Framing.Free,
+            CustomWidth = CustomWidth.Text,
+            CustomHeight = CustomHeight.Text
         };
         SaveSettings();
         Refresh();
+        UpdateCropOverlay();
     }
 
     private void SaveSettings()
@@ -192,7 +207,7 @@ public partial class MainWindow : Window
     }
 
     private async void ProcessAllClicked(object sender, RoutedEventArgs e) =>
-        await ProcessAsync(rows.Where(row => row.Result is null || row.Error is not null).ToArray());
+        await ProcessAsync(rows.Where(NeedsProcessing).ToArray());
 
     private async void ProcessSelectedClicked(object sender, RoutedEventArgs e)
     {
@@ -215,6 +230,7 @@ public partial class MainWindow : Window
             if (MessageBox.Show(this, $"{batch.Length} 枚の画像を Replicate に送信します。\nReplicate の利用料金がかかる場合があります。",
                 "クラウド処理", MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
         }
+        if (editingCrop) SetCropEditing(false);
         using var cancellation = new CancellationTokenSource();
         processing = cancellation;
         foreach (var row in batch)
@@ -240,7 +256,7 @@ public partial class MainWindow : Window
                 string? normalized = null;
                 try
                 {
-                    var expected = row.Size.At(options.Scale);
+                    var plan = Framing.Plan(row.Size, row.Crop, options);
                     result = storage.ReserveResult();
                     row.Status = "処理中";
                     statusOverride = $"{row.Name} を処理中";
@@ -248,13 +264,15 @@ public partial class MainWindow : Window
                     var outputPath = result;
                     if (cloud is null)
                     {
-                        await Task.Run(() => Images.Upscale(row.Path, options.Scale, outputPath, cancellation.Token), cancellation.Token);
+                        await Task.Run(() => Images.Upscale(row.Path, plan, outputPath, cancellation.Token), cancellation.Token);
                     }
                     else
                     {
+                        var cloudScale = plan.GetCloudScale();
+                        var cloudOutput = plan.Crop.Size.At(cloudScale);
                         normalized = Path.Combine(storage.Session, $"{Guid.NewGuid():N}.input.png");
                         var inputPath = normalized;
-                        await Task.Run(() => Images.PrepareCloudImage(row.Path, inputPath, cancellation.Token), cancellation.Token);
+                        await Task.Run(() => Images.PrepareCloudImage(row.Path, plan.Crop, inputPath, cancellation.Token), cancellation.Token);
                         var progress = new Progress<string>(text =>
                         {
                             if (processing == cancellation && row.Status == "処理中")
@@ -263,18 +281,19 @@ public partial class MainWindow : Window
                                 Refresh();
                             }
                         });
-                        await Task.Run(() => cloud.UpscaleAsync(inputPath, outputPath, options.Scale, options.EnhanceFaces,
+                        await Task.Run(() => cloud.UpscaleAsync(inputPath, outputPath, cloudScale, options.EnhanceFaces,
                             text => ((IProgress<string>)progress).Report(text), cancellation.Token), cancellation.Token);
                         Storage.DeleteQuietly(normalized);
                         normalized = null;
-                        await Task.Run(() => Images.NormalizeCloudResult(outputPath), cancellation.Token);
+                        await Task.Run(() => Images.FinishCloudResult(outputPath, cloudOutput, plan.Output), cancellation.Token);
                     }
                     cancellation.Token.ThrowIfCancellationRequested();
-                    if (await Task.Run(() => Images.ReadSize(outputPath, Images.ResultLimit)) != expected)
-                        throw new InvalidOperationException("処理結果の解像度が指定倍率と一致しません。");
+                    if (await Task.Run(() => Images.ReadSize(outputPath, Images.ResultLimit)) != plan.Output)
+                        throw new InvalidOperationException("処理結果の解像度が指定サイズと一致しません。");
                     Storage.DeleteQuietly(row.Result);
                     row.Result = result;
-                    row.Scale = options.Scale;
+                    row.ResultPlan = plan;
+                    row.ResultFaces = options.Cloud && options.EnhanceFaces;
                     row.ResultProvider = cloud is null ? "ローカル補間" : "Replicate";
                     row.Status = "完了";
                     result = null;
@@ -340,7 +359,7 @@ public partial class MainWindow : Window
                 var errors = new List<string>();
                 foreach (var row in batch)
                 {
-                    try { Images.Export(row.Result!, row.Name, directory, row.Scale, options.Format, options.JpegQuality); count++; }
+                    try { Images.Export(row.Result!, row.Name, directory, row.ResultPlan.Suffix, options.Format, options.JpegQuality); count++; }
                     catch (Exception ex) { errors.Add($"{row.Name}：{ex.Message}"); }
                 }
                 return (count, errors);
@@ -358,6 +377,8 @@ public partial class MainWindow : Window
     private void SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!initialized) return;
+        ResetCropDrag();
+        if (Selected is null) editingCrop = false;
         Refresh();
         _ = LoadPreviewAsync();
     }
@@ -376,6 +397,8 @@ public partial class MainWindow : Window
         PreviewFrame.Width = PreviewFrame.Height = 0;
         CompareControls.Visibility = Visibility.Collapsed;
         Divider.Visibility = Visibility.Collapsed;
+        CropOverlay.Visibility = Visibility.Collapsed;
+        CropHint.Visibility = Visibility.Collapsed;
     }
 
     internal async Task LoadPreviewAsync()
@@ -387,9 +410,11 @@ public partial class MainWindow : Window
             return;
         }
         EmptyPreview.Visibility = Visibility.Collapsed;
-        var resolvedResult = row.Result;
-        var displaySize = resolvedResult is null ? row.Size : row.Size.At(row.Scale);
-        var fullResolution = Zoom.SelectedIndex > 0;
+        var cropMode = editingCrop;
+        var resolvedResult = cropMode ? null : row.Result;
+        var resultPlan = row.ResultPlan;
+        var displaySize = resolvedResult is null ? row.Size : resultPlan.Output;
+        var fullResolution = !cropMode && Zoom.SelectedIndex > 0;
         using var cancellation = new CancellationTokenSource();
         preview = cancellation;
         try
@@ -399,7 +424,7 @@ public partial class MainWindow : Window
             {
                 var images = await Task.Run(() =>
                 {
-                    var before = Images.Preview(row.Path, fullResolution);
+                    var before = Images.Preview(row.Path, fullResolution, crop: resolvedResult is null ? null : resultPlan.Crop);
                     cancellation.Token.ThrowIfCancellationRequested();
                     var after = resolvedResult is null ? null : Images.Preview(resolvedResult, fullResolution, Images.ResultLimit);
                     return (before, after);
@@ -411,6 +436,7 @@ public partial class MainWindow : Window
                     previewSize = displaySize;
                     CompareControls.Visibility = images.after is null ? Visibility.Collapsed : Visibility.Visible;
                     Divider.Visibility = CompareControls.Visibility;
+                    CropOverlay.Visibility = CropHint.Visibility = cropMode ? Visibility.Visible : Visibility.Collapsed;
                     ResizePreview();
                 }
             }
@@ -435,7 +461,7 @@ public partial class MainWindow : Window
     {
         if (!initialized || previewSize is not ImageSize size) return;
         var dpi = VisualTreeHelper.GetDpi(this);
-        var ratio = Zoom.SelectedIndex switch
+        var ratio = (editingCrop ? 0 : Zoom.SelectedIndex) switch
         {
             1 => 1.0 / dpi.DpiScaleX,
             2 => 2.0 / dpi.DpiScaleX,
@@ -446,6 +472,7 @@ public partial class MainWindow : Window
         PreviewFrame.Width = size.Width * ratio;
         PreviewFrame.Height = size.Height * ratio;
         PositionDivider();
+        UpdateCropOverlay();
     }
 
     private void PositionDivider()
@@ -458,6 +485,111 @@ public partial class MainWindow : Window
         Canvas.SetLeft(Divider, Math.Clamp(x - 1, 0, PreviewFrame.Width));
     }
 
+    private void ToggleCropClicked(object sender, RoutedEventArgs e) => SetCropEditing(!editingCrop);
+
+    private void SetCropEditing(bool edit)
+    {
+        ResetCropDrag();
+        editingCrop = edit && Selected is not null;
+        Refresh();
+        _ = LoadPreviewAsync();
+    }
+
+    private void ResetCropClicked(object sender, RoutedEventArgs e)
+    {
+        if (Selected is not { } row || Busy) return;
+        ResetCropDrag();
+        row.Crop = CropSelection.Full;
+        Refresh();
+        UpdateCropOverlay();
+    }
+
+    private void CropStarted(object sender, MouseButtonEventArgs e)
+    {
+        if (Busy || !editingCrop || Selected is null || PreviewFrame.Width <= 0 || PreviewFrame.Height <= 0) return;
+        if (!CropOverlay.CaptureMouse()) return;
+        cropStart = e.GetPosition(CropOverlay);
+        e.Handled = true;
+    }
+
+    private void CropMoved(object sender, MouseEventArgs e)
+    {
+        if (cropStart is not Point start) return;
+        cropDraft = MakeCrop(start, e.GetPosition(CropOverlay));
+        UpdateCropOverlay();
+        RefreshFramingInfo();
+    }
+
+    private void CropEnded(object sender, MouseButtonEventArgs e)
+    {
+        if (cropStart is not Point start) return;
+        var end = e.GetPosition(CropOverlay);
+        if (Selected is { } row && Math.Abs(start.X - end.X) >= 3 && Math.Abs(start.Y - end.Y) >= 3)
+            row.Crop = MakeCrop(start, end);
+        ResetCropDrag();
+        Refresh();
+        UpdateCropOverlay();
+        e.Handled = true;
+    }
+
+    private void CropCaptureLost(object sender, MouseEventArgs e)
+    {
+        if (cropStart is null) return;
+        cropStart = null;
+        cropDraft = null;
+        RefreshFramingInfo();
+        UpdateCropOverlay();
+    }
+
+    private void ResetCropDrag()
+    {
+        cropStart = null;
+        cropDraft = null;
+        if (CropOverlay.IsMouseCaptured) CropOverlay.ReleaseMouseCapture();
+    }
+
+    private CropSelection MakeCrop(Point start, Point end) =>
+        CropSelection.Between(start.X / PreviewFrame.Width, start.Y / PreviewFrame.Height,
+            end.X / PreviewFrame.Width, end.Y / PreviewFrame.Height);
+
+    private void UpdateCropOverlay()
+    {
+        if (!editingCrop || Selected is not { } row || previewSize is null) return;
+        var selection = cropDraft ?? row.Crop;
+        PixelCrop crop;
+        try { crop = Framing.Crop(row.Size, selection, settings); }
+        catch (InvalidOperationException) { crop = selection.ToPixels(row.Size); }
+        var full = new Rect(0, 0, PreviewFrame.Width, PreviewFrame.Height);
+        var visible = new Rect(full.Width * crop.X / row.Size.Width, full.Height * crop.Y / row.Size.Height,
+            full.Width * crop.Width / row.Size.Width, full.Height * crop.Height / row.Size.Height);
+        CropShade.Data = new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(full), new RectangleGeometry(visible));
+        CropOutline.Data = new RectangleGeometry(visible);
+    }
+
+    private bool NeedsProcessing(Row row)
+    {
+        if (row.Result is null || row.Error is not null) return true;
+        try
+        {
+            return row.ResultPlan != Framing.Plan(row.Size, row.Crop, settings)
+                || (row.ResultProvider == "Replicate") != settings.Cloud
+                || row.ResultFaces != (settings.Cloud && settings.EnhanceFaces);
+        }
+        catch (InvalidOperationException) { return true; }
+    }
+
+    private void RefreshFramingInfo()
+    {
+        FramingInfo.Text = "";
+        if (Selected is not { } row) return;
+        try
+        {
+            var plan = Framing.Plan(row.Size, cropDraft ?? row.Crop, settings);
+            FramingInfo.Text = $"クロップ  {plan.Crop.Size}\n出力予定  {plan.Output}";
+        }
+        catch (InvalidOperationException ex) { FramingInfo.Text = ex.Message; }
+    }
+
     private void Refresh()
     {
         if (!initialized) return;
@@ -467,18 +599,30 @@ public partial class MainWindow : Window
         QualityText.Text = $"JPEG 品質 {settings.JpegQuality}%";
         FolderText.Text = settings.ExportFolder ?? "保存時にフォルダーを選択";
         FolderText.ToolTip = settings.ExportFolder;
+        var byScale = settings.OutputPreset == Framing.ByScale;
+        ScaleOptions.Visibility = byScale ? Visibility.Visible : Visibility.Collapsed;
+        CustomSizeOptions.Visibility = settings.OutputPreset == Framing.Custom ? Visibility.Visible : Visibility.Collapsed;
+        PresetHint.Visibility = byScale ? Visibility.Collapsed : Visibility.Visible;
+        AspectRatio.IsEnabled = !Busy && byScale;
         Provider.IsEnabled = Scale.IsEnabled = Format.IsEnabled = Enhance.IsEnabled = JpegQuality.IsEnabled = !Busy;
+        OutputPreset.IsEnabled = CustomWidth.IsEnabled = CustomHeight.IsEnabled = !Busy;
+        CropButton.IsEnabled = !Busy && Selected is not null;
+        ResetCropButton.IsEnabled = !Busy && Selected is { } image && image.Crop != CropSelection.Full;
+        CropOverlay.IsHitTestVisible = !Busy;
+        CropButton.Content = editingCrop ? "クロップを確定" : "クロップを編集";
+        Zoom.IsEnabled = !editingCrop;
         RemoveButton.IsEnabled = ProcessSelectedButton.IsEnabled = !Busy && Selected is not null;
         SaveSelectedButton.IsEnabled = !Busy && Selected?.Result is not null;
         ClearButton.IsEnabled = SaveAllButton.IsEnabled = !Busy && rows.Any(row => row.Result is not null);
-        ProcessAllButton.IsEnabled = !Busy && rows.Any(row => row.Result is null || row.Error is not null);
+        ProcessAllButton.IsEnabled = !Busy && rows.Any(NeedsProcessing);
         CancelButton.IsEnabled = processing is { IsCancellationRequested: false };
         if (Selected is { } row)
         {
-            SelectionInfo.Text = row.Result is null ? $"元画像  {row.Size}" : $"元画像  {row.Size}\n結果  {row.Size.At(row.Scale)}\n{row.ResultProvider}";
+            SelectionInfo.Text = row.Result is null ? $"元画像  {row.Size}" : $"元画像  {row.Size}\n前回の結果  {row.ResultPlan.Output}\n{row.ResultProvider}";
             SelectionError.Text = row.Error ?? "";
         }
         else { SelectionInfo.Text = SelectionError.Text = ""; }
+        RefreshFramingInfo();
         StatusLine.Text = statusOverride ?? $"{rows.Count} 枚  ·  処理済み {rows.Count(row => row.Result is not null)} 枚";
     }
 
@@ -513,7 +657,9 @@ internal sealed class Row(string path, ImageSize size) : INotifyPropertyChanged
     public string Name { get; } = System.IO.Path.GetFileName(path);
     public ImageSize Size { get; } = size;
     public string? Result { get; set; }
-    public int Scale { get; set; }
+    public CropSelection Crop { get; set; } = CropSelection.Full;
+    public FramingPlan ResultPlan { get; set; }
+    public bool ResultFaces { get; set; }
     public string? ResultProvider { get; set; }
     public string? Error { get; set; }
     public event PropertyChangedEventHandler? PropertyChanged;

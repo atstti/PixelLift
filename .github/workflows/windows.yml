@@ -72,9 +72,9 @@ jobs:
           @'
           Windows 11 x64 向けの PixelLift AI プレビューです。**PixelLiftAI-Windows-x64-Setup.exe** をダウンロードして起動してください。実行環境はインストーラーに含まれています。
 
-          初期設定はオフラインのローカル補間（Mock）です。2・4・8倍、前後比較、複数画像の処理、PNG・JPEG・TIFF 保存に対応します。Replicate は設定で選択でき、本番の API 呼び出しを伴わないテストを実行済みです。
+          初期設定はオフラインのローカル補間（Mock）です。2・4・8倍、手動クロップ、縦横比、出力サイズのプリセットとカスタム寸法、前後比較、一括保存に対応します。Replicate は設定で選択でき、本番の API 呼び出しを伴わないテストを実行済みです。
 
           インストーラーは未署名のため、Windows が確認を表示することがあります。
           '@ | Set-Content -LiteralPath $notes -Encoding utf8
           "[Windows のビルド・テスト記録]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" | Add-Content -LiteralPath $notes
-          gh release create $env:GITHUB_REF_NAME "$env:RUNNER_TEMP/PixelLiftAI-Windows-x64-Setup.exe" "$env:RUNNER_TEMP/pixellift-windows-test.txt" --repo $env:GITHUB_REPOSITORY --verify-tag --title 'PixelLift AI 1.0.0 Windows Preview' --notes-file $notes --prerelease
+          gh release create $env:GITHUB_REF_NAME "$env:RUNNER_TEMP/PixelLiftAI-Windows-x64-Setup.exe" "$env:RUNNER_TEMP/pixellift-windows-test.txt" --repo $env:GITHUB_REPOSITORY --verify-tag --title 'PixelLift AI 1.1.0 Windows Preview' --notes-file $notes --prerelease

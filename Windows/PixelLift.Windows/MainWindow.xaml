@@ -92,12 +92,20 @@
                         <Canvas IsHitTestVisible="False">
                             <Border x:Name="Divider" Background="#ECFFFF" Width="2" Visibility="Collapsed"/>
                         </Canvas>
+                        <Grid x:Name="CropOverlay" Visibility="Collapsed" Background="Transparent" Cursor="Cross"
+                              MouseLeftButtonDown="CropStarted" MouseMove="CropMoved" MouseLeftButtonUp="CropEnded"
+                              LostMouseCapture="CropCaptureLost">
+                            <Path x:Name="CropShade" Fill="#990A1422" IsHitTestVisible="False"/>
+                            <Path x:Name="CropOutline" Stroke="#FFFFFF" StrokeThickness="2" IsHitTestVisible="False"/>
+                        </Grid>
                     </Grid>
                 </ScrollViewer>
                 <StackPanel Grid.Row="1" x:Name="EmptyPreview" VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False" Margin="24">
                     <TextBlock Text="ここに画像をドロップ" Foreground="#E7EDF6" FontSize="22" TextAlignment="Center" FontWeight="SemiBold"/>
                     <TextBlock Text="PNG、JPEG、TIFF、WebP" Foreground="#A4B7CC" Margin="0,8,0,0" TextAlignment="Center"/>
                 </StackPanel>
+                <TextBlock Grid.Row="2" x:Name="CropHint" Text="画像の上をドラッグして、残したい範囲を選択"
+                           Margin="15,0" VerticalAlignment="Center" Foreground="White" Visibility="Collapsed"/>
                 <Grid Grid.Row="2" x:Name="CompareControls" Margin="15,0" Visibility="Collapsed">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -125,8 +133,37 @@
                                 <Hyperlink Click="BillingClicked">Replicate の請求設定</Hyperlink>
                             </TextBlock>
                         </StackPanel>
-                        <TextBlock Text="倍率" Style="{StaticResource FieldLabel}"/>
-                        <ComboBox x:Name="Scale" SelectionChanged="SettingsChanged" AutomationProperties.Name="倍率"/>
+                        <TextBlock Text="出力サイズ" Style="{StaticResource FieldLabel}"/>
+                        <ComboBox x:Name="OutputPreset" DisplayMemberPath="Label" SelectedValuePath="Id"
+                                  SelectionChanged="SettingsChanged" AutomationProperties.Name="出力サイズのプリセット"/>
+                        <StackPanel x:Name="ScaleOptions">
+                            <TextBlock Text="倍率" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="Scale" SelectionChanged="SettingsChanged" AutomationProperties.Name="倍率"/>
+                        </StackPanel>
+                        <Grid x:Name="CustomSizeOptions" Margin="0,7,0,0" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="CustomWidth" Padding="6,4" MaxLength="6" TextChanged="SettingsChanged" AutomationProperties.Name="出力の幅（ピクセル）"/>
+                            <TextBlock Grid.Column="1" Text=" × " VerticalAlignment="Center"/>
+                            <TextBox Grid.Column="2" x:Name="CustomHeight" Padding="6,4" MaxLength="6" TextChanged="SettingsChanged" AutomationProperties.Name="出力の高さ（ピクセル）"/>
+                        </Grid>
+                        <TextBlock Text="縦横比" Style="{StaticResource FieldLabel}"/>
+                        <ComboBox x:Name="AspectRatio" DisplayMemberPath="Label" SelectedValuePath="Id"
+                                  SelectionChanged="SettingsChanged" AutomationProperties.Name="クロップの縦横比"/>
+                        <TextBlock x:Name="PresetHint" Text="指定した出力サイズの比率でクロップします。"
+                                   Style="{StaticResource SmallNote}" Margin="0,5,0,0" Visibility="Collapsed"/>
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="CropButton" Content="クロップを編集" Click="ToggleCropClicked"/>
+                            <Button Grid.Column="1" x:Name="ResetCropButton" Content="リセット" Click="ResetCropClicked" Margin="6,0,0,0"/>
+                        </Grid>
+                        <TextBlock x:Name="FramingInfo" Style="{StaticResource SmallNote}" Margin="0,7,0,0"/>
                         <TextBlock Text="書き出し形式" Style="{StaticResource FieldLabel}"/>
                         <ComboBox x:Name="Format" SelectionChanged="SettingsChanged" AutomationProperties.Name="書き出し形式"/>
                         <StackPanel x:Name="JpegOptions" Visibility="Collapsed">
