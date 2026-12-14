@@ -13,6 +13,7 @@ public struct ImageInfo: Sendable, Equatable {
     public let type: String
     public let frameCount: Int
     public let modifiedAt: Date?
+    public var size: PixelSize { PixelSize(width: width, height: height) }
 }
 
 public enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
@@ -78,34 +79,75 @@ public enum ImageFiles {
         return image
     }
 
-    public static func prepareUpload(_ input: URL, to output: URL) throws {
+    public static func cropped(_ image: CGImage, to crop: PixelCrop) throws -> CGImage {
+        guard crop.x >= 0, crop.y >= 0, crop.width > 0, crop.height > 0,
+              crop.width <= image.width - crop.x, crop.height <= image.height - crop.y else {
+            throw PixelLiftError.sourceChanged
+        }
+        if crop.isFull(PixelSize(width: image.width, height: image.height)) { return image }
+        guard let result = image.cropping(to: CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)) else {
+            throw PixelLiftError.invalidImage
+        }
+        return result
+    }
+
+    public static func prepareUpload(_ input: URL, to output: URL, crop: PixelCrop? = nil) throws {
         try autoreleasepool {
             let info = try inspect(input, limit: ImageLimits.cloudBytes)
             let image = try pixels(input, info: info)
-            try write(image, to: output, format: .png, limit: ImageLimits.cloudBytes)
+            let visible = try crop.map { try cropped(image, to: $0) } ?? image
+            try write(visible, to: output, format: .png, limit: ImageLimits.cloudBytes)
             _ = try inspect(output, limit: ImageLimits.cloudBytes)
         }
     }
 
-    public static func interpolate(_ input: URL, to output: URL, scale: UpscaleScale) throws {
+    public static func interpolate(_ input: URL, to output: URL, scale: UpscaleScale, framing: FramingPlan? = nil) throws {
         try autoreleasepool {
             let info = try inspect(input)
-            try ImageLimits.check(width: info.width, height: info.height, scale: scale.rawValue)
-            let image = try pixels(input, info: info)
-            let scaled = CIImage(cgImage: image).applyingFilter("CILanczosScaleTransform", parameters: [
-                kCIInputScaleKey: Double(scale.rawValue)
-            ])
-            let bounds = CGRect(x: 0, y: 0, width: info.width * scale.rawValue, height: info.height * scale.rawValue)
-            guard let result = context.createCGImage(scaled, from: bounds) else {
-                throw PixelLiftError.encodingFailed
-            }
+            let plan = try framing ?? .scaled(info.size, by: scale)
+            let image = try cropped(pixels(input, info: info), to: plan.crop)
+            let result = try resize(image, to: plan.output)
             try write(result, to: output, format: .png, limit: ImageLimits.resultBytes)
         }
     }
 
+    public static func finishCloudResult(_ output: URL, input: PixelSize, scale: UpscaleScale, size: PixelSize) throws {
+        try autoreleasepool {
+            let info = try inspect(output, limit: ImageLimits.resultBytes)
+            guard try info.size == input.scaled(scale) else { throw PixelLiftError.wrongOutputDimensions }
+            if info.size == size { return }
+            let staged = output.appendingPathExtension("resized")
+            defer { try? FileManager.default.removeItem(at: staged) }
+            let result = try resize(pixels(output, info: info), to: size)
+            try write(result, to: staged, format: .png, limit: ImageLimits.resultBytes)
+            _ = try FileManager.default.replaceItemAt(output, withItemAt: staged)
+        }
+    }
+
+    private static func resize(_ image: CGImage, to size: PixelSize) throws -> CGImage {
+        if image.width == size.width && image.height == size.height { return image }
+        try ImageLimits.check(width: size.width, height: size.height)
+        let scaleY = Double(size.height) / Double(image.height)
+        let scaleX = Double(size.width) / Double(image.width)
+        let scaled = CIImage(cgImage: image).applyingFilter("CILanczosScaleTransform", parameters: [
+            kCIInputScaleKey: scaleY, kCIInputAspectRatioKey: scaleX / scaleY
+        ])
+        let bounds = CGRect(x: 0, y: 0, width: size.width, height: size.height)
+        guard let result = context.createCGImage(scaled, from: bounds) else { throw PixelLiftError.encodingFailed }
+        return result
+    }
+
     public static func export(_ source: URL, into folder: URL, originalName: String,
                               scale: UpscaleScale, format: ExportFormat, quality: Double) throws -> URL {
-        try autoreleasepool {
+        try export(source, into: folder, originalName: originalName, sizeSuffix: "\(scale.rawValue)x", format: format, quality: quality)
+    }
+
+    public static func export(_ source: URL, into folder: URL, originalName: String,
+                              sizeSuffix: String, format: ExportFormat, quality: Double) throws -> URL {
+        guard !sizeSuffix.isEmpty, sizeSuffix.utf8.allSatisfy({ (48...57).contains($0) || $0 == 120 }) else {
+            throw PixelLiftError.invalidOutputSize
+        }
+        return try autoreleasepool {
             let tmp = folder.appendingPathComponent(".pixellift-\(UUID().uuidString).tmp")
             defer { try? FileManager.default.removeItem(at: tmp) }
             let info = try inspect(source, limit: ImageLimits.resultBytes)
@@ -120,7 +162,7 @@ public enum ImageFiles {
             if stem.isEmpty { stem = "image" }
             for index in 1...10_000 {
                 let suffix = index == 1 ? "" : "_\(index)"
-                let filename = "\(stem)_\(scale.rawValue)x\(suffix).\(format.fileExtension)"
+                let filename = "\(stem)_\(sizeSuffix)\(suffix).\(format.fileExtension)"
                 let destination = folder.appendingPathComponent(filename)
                 let status = tmp.withUnsafeFileSystemRepresentation { from in
                     destination.withUnsafeFileSystemRepresentation { to in
@@ -217,7 +259,7 @@ public struct MockUpscaleProvider: CloudUpscaleProvider {
                         progress: @escaping @Sendable (UpscaleStage) async -> Void) async throws {
         await progress(.processing)
         try await Task.sleep(for: .milliseconds(350))
-        try ImageFiles.interpolate(input, to: output, scale: options.scale)
+        try ImageFiles.interpolate(input, to: output, scale: options.scale, framing: options.framing)
         try Task.checkCancellation()
     }
 }

@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 struct WorkspaceView: View {
     @ObservedObject var model: WorkspaceModel
+    @State private var editingCropID: UUID?
+
     @State private var receivingDrop = false
 
     var body: some View {
@@ -38,6 +40,7 @@ struct WorkspaceView: View {
         } message: {
             Text("画像\(model.consentCount)件をReplicateのサーバーに送信します。API利用料金が発生する可能性があります。予測データは通常1時間で削除されます。")
         }
+        .onChange(of: model.selectedID) { _, _ in editingCropID = nil }
         .alert(item: $model.message) { message in
             Alert(title: Text(message.title), message: Text(message.text))
         }
@@ -83,7 +86,12 @@ struct WorkspaceView: View {
     private var preview: some View {
         Group {
             if let item = model.selected {
-                ComparePreview(item: item, result: item.result)
+                if editingCropID == item.id && !item.status.isEnqueued {
+                    CropEditor(item: item, framing: model.framing) { crop in model.setCrop(crop, for: item.id) }
+                        .id(item.id)
+                } else {
+                    ComparePreview(item: item, result: item.result)
+                }
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled")
@@ -105,9 +113,6 @@ struct WorkspaceView: View {
                 Picker("プロバイダー", selection: $model.provider) {
                     ForEach(ProviderChoice.allCases) { provider in Text(provider.label).tag(provider) }
                 }
-                Picker("倍率", selection: $model.scale) {
-                    ForEach(UpscaleScale.allCases) { scale in Text("\(scale.rawValue)倍").tag(scale) }
-                }
                 if model.provider == .replicate {
                     Picker("高画質化モード", selection: $model.mode) {
                         ForEach(model.provider.modes) { mode in Text(mode.title).tag(mode) }
@@ -126,7 +131,7 @@ struct WorkspaceView: View {
                     Text("Mockはローカル補間で操作を確認するモードです。AI処理は行いません。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if model.scale == .eight && model.provider == .replicate {
+                if model.framing.preset == .scale && model.scale == .eight && model.provider == .replicate {
                     Text("8倍は1回の処理です。画像サイズによって処理時間と料金が増え、細部が変化する場合があります。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -135,6 +140,7 @@ struct WorkspaceView: View {
                     Text("2件").tag(2)
                 }
             }
+            framingSection
             if let item = model.selected {
                 Section("選択した画像") {
                     LabeledContent("解像度") {
@@ -161,7 +167,7 @@ struct WorkspaceView: View {
                             .disabled(model.saving || model.maintainingCache)
                     }
                     if !item.status.isEnqueued, let result = item.result {
-                        LabeledContent(item.status.canRetry ? "前回の処理結果" : "処理結果") {
+                        LabeledContent(item.status.canRetry || model.needsProcessing(item) ? "前回の処理結果" : "処理結果") {
                             Text("\(result.info.width.formatted(.number.grouping(.never))) × \(result.info.height.formatted(.number.grouping(.never))) px")
                         }
                         LabeledContent("処理済みプロバイダー", value: result.provider)
@@ -173,6 +179,66 @@ struct WorkspaceView: View {
                 }
             }
         }.formStyle(.grouped)
+    }
+
+    private var framingSection: some View {
+        Section("出力サイズとクロップ") {
+            Picker("出力サイズ", selection: $model.framing.preset) {
+                ForEach(OutputPreset.allCases) { preset in
+                    if let size = preset.size {
+                        Text("\(size.width.formatted(.number.grouping(.never))) × \(size.height.formatted(.number.grouping(.never)))").tag(preset)
+                    } else {
+                        Text(preset == .scale ? "倍率で指定" : "カスタム").tag(preset)
+                    }
+                }
+            }
+            if model.framing.preset == .scale {
+                Picker("倍率", selection: $model.scale) {
+                    ForEach(UpscaleScale.allCases) { scale in Text("\(scale.rawValue)倍").tag(scale) }
+                }
+                Picker("縦横比", selection: $model.framing.aspectRatio) {
+                    ForEach(AspectRatio.allCases) { ratio in
+                        if ratio == .free { Text("自由").tag(ratio) }
+                        else if ratio == .original { Text("元画像と同じ").tag(ratio) }
+                        else { Text(ratio.rawValue).tag(ratio) }
+                    }
+                }
+            } else {
+                if model.framing.preset == .custom {
+                    HStack {
+                        TextField("幅", text: $model.framing.customWidth)
+                            .textFieldStyle(.roundedBorder).accessibilityLabel("出力の幅（ピクセル）")
+                        Text("×")
+                        TextField("高さ", text: $model.framing.customHeight)
+                            .textFieldStyle(.roundedBorder).accessibilityLabel("出力の高さ（ピクセル）")
+                        Text("px")
+                    }
+                }
+                Text("指定した出力サイズの比率でクロップします。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let item = model.selected {
+                HStack {
+                    Button(editingCropID == item.id ? "クロップを確定" : "クロップを編集") {
+                        editingCropID = editingCropID == item.id ? nil : item.id
+                    }
+                    Button("リセット") { model.setCrop(.full, for: item.id) }
+                        .disabled(item.crop == .full)
+                }
+                .disabled(item.status.isEnqueued || model.saving || model.maintainingCache)
+                if let plan = try? model.framing.plan(in: item.info.size, selection: item.crop, scale: model.scale) {
+                    LabeledContent("クロップ") { sizeText(plan.crop.size) }
+                    LabeledContent("出力予定") { sizeText(plan.output) }
+                } else {
+                    Text("幅・高さ、クロップ範囲、倍率を確認してください。")
+                        .font(.caption).foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    private func sizeText(_ size: PixelSize) -> Text {
+        Text("\(size.width.formatted(.number.grouping(.never))) × \(size.height.formatted(.number.grouping(.never))) px")
     }
 
     private var footer: some View {
@@ -188,7 +254,10 @@ struct WorkspaceView: View {
             if model.busy { Button("すべてキャンセル", action: model.cancelAll) }
             Button("すべての結果を保存…", action: model.saveAll)
                 .disabled(!model.canSave || model.resultCount == 0)
-            Button("未処理\(model.readyCount)件を開始", action: model.start)
+            Button("\(model.readyCount)件を処理") {
+                editingCropID = nil
+                model.start()
+            }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canStart)
         }.padding(12)

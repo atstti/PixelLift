@@ -22,8 +22,12 @@ public struct ReplicateUpscaleProvider: CloudUpscaleProvider {
         let prepared = output.deletingLastPathComponent().appendingPathComponent("input.png")
         defer { try? FileManager.default.removeItem(at: prepared) }
         try Task.checkCancellation()
-        try ImageFiles.prepareUpload(input, to: prepared)
+        try ImageFiles.prepareUpload(input, to: prepared, crop: options.framing?.crop)
         try await client.run(png: prepared, output: output, options: options, progress: progress)
+        if let framing = options.framing {
+            try Task.checkCancellation()
+            try ImageFiles.finishCloudResult(output, input: framing.crop.size, scale: options.scale, size: framing.output)
+        }
     }
 }
 #endif

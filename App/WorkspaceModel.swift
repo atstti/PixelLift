@@ -47,6 +47,7 @@ enum RowStatus: Sendable {
 struct BatchRequest: Sendable {
     let provider: ProviderChoice
     let options: UpscaleOptions
+    let framing: FramingSettings
 }
 
 struct WorkspaceImage: Identifiable, Sendable {
@@ -56,6 +57,8 @@ struct WorkspaceImage: Identifiable, Sendable {
     var result: RenderedResult?
     var status: RowStatus = .ready
     var lastRequest: BatchRequest?
+    var lastCrop: CropSelection?
+    var crop: CropSelection = .full
 }
 
 @MainActor
@@ -66,6 +69,15 @@ final class WorkspaceModel: ObservableObject {
     @Published var settingsMessage: UserMessage?
     @Published var scale: UpscaleScale = .four {
         didSet { UserDefaults.standard.set(scale.rawValue, forKey: "scale") }
+    }
+    @Published var framing = FramingSettings() {
+        didSet {
+            let defaults = UserDefaults.standard
+            defaults.set(framing.preset.rawValue, forKey: "outputPreset")
+            defaults.set(framing.aspectRatio.rawValue, forKey: "aspectRatio")
+            defaults.set(framing.customWidth, forKey: "customWidth")
+            defaults.set(framing.customHeight, forKey: "customHeight")
+        }
     }
     @Published var provider: ProviderChoice = .mock {
         didSet { UserDefaults.standard.set(provider.rawValue, forKey: "provider") }
@@ -99,6 +111,7 @@ final class WorkspaceModel: ObservableObject {
     private struct Submission {
         let ids: [UUID]
         let request: BatchRequest
+        let crops: [UUID: CropSelection]
     }
 
     private let queue = JobQueue<RenderedResult>()
@@ -109,7 +122,7 @@ final class WorkspaceModel: ObservableObject {
     private var quitObserver: NSObjectProtocol?
 
     var selected: WorkspaceImage? { images.first { $0.id == selectedID } }
-    var readyCount: Int { images.filter { if case .ready = $0.status { return true }; return false }.count }
+    var readyCount: Int { images.filter(needsProcessing).count }
     var runningCount: Int { images.filter { switch $0.status { case .running, .cancelling: return true; default: return false } }.count }
     var waitingCount: Int { images.filter { if case .waiting = $0.status { return true }; return false }.count }
     var completedCount: Int { images.filter { if case .completed = $0.status { return true }; return false }.count }
@@ -141,6 +154,12 @@ final class WorkspaceModel: ObservableObject {
         exportFormat = ExportFormat(rawValue: preferences.string(forKey: "exportFormat") ?? "") ?? .png
         jpegQuality = min(1, max(0.05, preferences.object(forKey: "jpegQuality") as? Double ?? 0.92))
         concurrentJobs = min(2, max(1, preferences.integer(forKey: "concurrentJobs")))
+        var framingDefaults = FramingSettings()
+        framingDefaults.preset = OutputPreset(rawValue: preferences.string(forKey: "outputPreset") ?? "") ?? .scale
+        framingDefaults.aspectRatio = AspectRatio(rawValue: preferences.string(forKey: "aspectRatio") ?? "") ?? .free
+        framingDefaults.customWidth = preferences.string(forKey: "customWidth") ?? "1920"
+        framingDefaults.customHeight = preferences.string(forKey: "customHeight") ?? "1080"
+        framing = framingDefaults
 
         if let directory = cacheDirectory {
             quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
@@ -236,19 +255,30 @@ final class WorkspaceModel: ObservableObject {
 
     func saveAll() { save(images) }
 
+    func setCrop(_ crop: CropSelection, for id: UUID) {
+        guard let index = images.firstIndex(where: { $0.id == id }),
+              !images[index].status.isEnqueued, !saving, !maintainingCache else { return }
+        images[index].crop = crop
+    }
+
+    func needsProcessing(_ image: WorkspaceImage) -> Bool {
+        if case .ready = image.status { return true }
+        guard case .completed = image.status, let result = image.result else { return false }
+        let request = currentRequest
+        let plan = try? request.framing.plan(in: image.info.size, selection: image.crop, scale: request.options.scale)
+        return result.plan != plan || result.provider != request.provider.label || result.mode != request.options.mode
+    }
+
     func start() {
-        let ids = images.compactMap { item -> UUID? in
-            if case .ready = item.status { return item.id }
-            return nil
-        }
-        request(ids: ids, settings: currentRequest)
+        request(ids: images.filter(needsProcessing).map(\.id), settings: currentRequest)
     }
 
     func reprocess(_ id: UUID) { request(ids: [id], settings: currentRequest) }
 
     func retry(_ id: UUID) {
-        guard let previous = images.first(where: { $0.id == id })?.lastRequest else { return }
-        request(ids: [id], settings: previous)
+        guard let row = images.first(where: { $0.id == id }), let request = row.lastRequest else { return }
+        let crop = row.lastCrop ?? row.crop
+        self.request(ids: [id], settings: request, cropOverride: crop)
     }
 
     func cancel(_ id: UUID) { queue.cancel(id) }
@@ -313,12 +343,14 @@ final class WorkspaceModel: ObservableObject {
 
     private var currentRequest: BatchRequest {
         BatchRequest(provider: provider, options: UpscaleOptions(scale: scale,
-                     mode: provider.modes.contains(mode) ? mode : (provider.modes.first ?? .standard)))
+                     mode: provider.modes.contains(mode) ? mode : (provider.modes.first ?? .standard)), framing: framing)
     }
 
-    private func request(ids: [UUID], settings: BatchRequest) {
+    private func request(ids: [UUID], settings: BatchRequest, cropOverride: CropSelection? = nil) {
         guard !ids.isEmpty, !saving, !maintainingCache else { return }
-        let submission = Submission(ids: ids, request: settings)
+        let selectedIDs = Set(ids)
+        let crops = Dictionary(uniqueKeysWithValues: images.filter { selectedIDs.contains($0.id) }.map { ($0.id, cropOverride ?? $0.crop) })
+        let submission = Submission(ids: ids, request: settings, crops: crops)
         if settings.provider == .replicate {
             guard tokenSaved else {
                 message = UserMessage(title: "APIキーの設定", text: PixelLiftError.missingToken.userText)
@@ -349,38 +381,42 @@ final class WorkspaceModel: ObservableObject {
         }
         let jobs: [UpscaleJob<RenderedResult>] = submission.ids.compactMap { id in
             guard let index = images.firstIndex(where: { $0.id == id }), !images[index].status.isEnqueued else { return nil }
-            images[index].lastRequest = submission.request
+            guard let crop = submission.crops[id] else { return nil }
+            let request = submission.request
+            images[index].lastRequest = request
+            images[index].lastCrop = crop
             let item = images[index]
-            let options = submission.request.options
             return UpscaleJob(id: id) { progress in
-                try await Self.process(item, options: options, using: client, cache: cache, progress: progress)
+                try await Self.process(item, request: request, crop: crop, using: client, cache: cache, progress: progress)
             }
         }
         queue.enqueue(jobs)
     }
 
-    private nonisolated static func process(_ item: WorkspaceImage, options: UpscaleOptions,
+    private nonisolated static func process(_ item: WorkspaceImage, request: BatchRequest, crop: CropSelection,
                          using client: any CloudUpscaleProvider, cache: ResultCache,
                          progress: @escaping UpscaleJob<RenderedResult>.Progress) async throws -> RenderedResult {
         let access = item.url.startAccessingSecurityScopedResource()
         defer { if access { item.url.stopAccessingSecurityScopedResource() } }
         let input = try ImageFiles.inspect(item.url, limit: client.sendsImages ? ImageLimits.cloudBytes : ImageLimits.importBytes)
-        let scale = options.scale.rawValue
-        try ImageLimits.check(width: input.width, height: input.height, scale: scale)
         guard input == item.info else { throw PixelLiftError.sourceChanged }
+        let plan = try request.framing.plan(in: input.size, selection: crop, scale: request.options.scale)
+        let effectiveScale = client.sendsImages ? try plan.cloudScale() : plan.scale
+        let options = UpscaleOptions(scale: effectiveScale, mode: request.options.mode, framing: plan)
         try Task.checkCancellation()
-        // The upload scratch (two input copies at most) is removed before downloading the result.
-        let ticket = try await cache.reserve(bytes: ImageLimits.resultBytes)
+        // A fixed-size cloud job may temporarily hold the downloaded and resized results.
+        let reserve = ImageLimits.resultBytes * (client.sendsImages && plan.fixedSize ? 2 : 1)
+        let ticket = try await cache.reserve(bytes: reserve)
         do {
             try await client.upscale(input: item.url, output: ticket.output, options: options, progress: progress)
             try Task.checkCancellation()
             let info = try ImageFiles.inspect(ticket.output, limit: ImageLimits.resultBytes)
-            guard info.width == input.width * scale, info.height == input.height * scale else {
+            guard info.size == plan.output else {
                 throw PixelLiftError.wrongOutputDimensions
             }
             _ = try ImageFiles.preview(ticket.output, maxSide: 32)
             try await cache.commit(ticket)
-            return RenderedResult(ticket: ticket, info: info, scale: options.scale, provider: client.name)
+            return RenderedResult(ticket: ticket, info: info, plan: plan, provider: client.name, mode: options.mode)
         } catch {
             try? await cache.remove(ticket)
             throw error
@@ -424,7 +460,7 @@ final class WorkspaceModel: ObservableObject {
                     guard let result = item.result else { continue }
                     do {
                         let file = try ImageFiles.export(result.url, into: folder, originalName: item.url.lastPathComponent,
-                                                        scale: result.scale, format: format, quality: quality)
+                                                        sizeSuffix: result.plan.filenameSuffix, format: format, quality: quality)
                         saved.append(file.lastPathComponent)
                     } catch {
                         failures.append((item.url.lastPathComponent, error as? PixelLiftError ?? .fileOperation))

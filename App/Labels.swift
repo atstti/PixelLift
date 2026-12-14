@@ -13,6 +13,7 @@ extension PixelLiftError {
         switch self {
         case .sourceChanged: return String(localized: "追加後に元画像が変更されました。一覧から外して追加し直してください。")
         case .invalidImage: return String(localized: "対応する画像を読み込めませんでした。")
+        case .invalidOutputSize: return String(localized: "カスタムサイズの幅と高さに正の整数を入力してください。")
         case .dimensionsTooLarge: return String(localized: "画像の辺が16,384 px、または面積が3,200万画素の上限を超えます。倍率を下げてください。")
         case .inputTooLarge: return String(localized: "入力画像が容量上限を超えました。")
         case .outputTooLarge: return String(localized: "処理結果が128 MiBの上限を超えました。")

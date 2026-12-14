@@ -6,8 +6,9 @@ struct RenderedResult: Equatable, Sendable {
     let ticket: ResultCache.Ticket
     var url: URL { ticket.output }
     let info: ImageInfo
-    let scale: UpscaleScale
+    let plan: FramingPlan
     let provider: String
+    let mode: UpscaleMode
 }
 
 private enum PreviewZoom: Int, CaseIterable, Identifiable {
@@ -201,7 +202,23 @@ private actor PreviewDecoder {
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         return try autoreleasepool {
             try Task.checkCancellation()
-            let original = try loadImage(url, info: info, fullResolution: fullResolution)
+            let before = try loadImage(url, info: info, fullResolution: fullResolution)
+            let original: CGImage
+            if let crop = result?.plan.crop, !crop.isFull(info.size) {
+                if fullResolution {
+                    original = try ImageFiles.cropped(before, to: crop)
+                } else {
+                    let x = Int((Double(crop.x) * Double(before.width) / Double(info.width)).rounded(.down))
+                    let y = Int((Double(crop.y) * Double(before.height) / Double(info.height)).rounded(.down))
+                    let right = Int((Double(crop.x + crop.width) * Double(before.width) / Double(info.width)).rounded(.up))
+                    let bottom = Int((Double(crop.y + crop.height) * Double(before.height) / Double(info.height)).rounded(.up))
+                    let bounds = CGRect(x: x, y: y, width: min(right, before.width) - x, height: min(bottom, before.height) - y)
+                    guard let cropped = before.cropping(to: bounds) else { throw PixelLiftError.invalidImage }
+                    original = cropped
+                }
+            } else {
+                original = before
+            }
             try Task.checkCancellation()
             let processed = try result.map { output in
                 try loadImage(output.url, info: output.info, fullResolution: fullResolution)
@@ -213,5 +230,83 @@ private actor PreviewDecoder {
     private func loadImage(_ url: URL, info: ImageInfo, fullResolution: Bool) throws -> CGImage {
         if fullResolution { return try ImageFiles.pixels(url, info: info) }
         return try ImageFiles.preview(url, maxSide: 2400)
+    }
+}
+
+
+@MainActor
+struct CropEditor: View {
+    let item: WorkspaceImage
+    let framing: FramingSettings
+    let onChange: (CropSelection) -> Void
+
+    @State private var source: CGImage?
+    @State private var draft: CropSelection?
+    @State private var loadFailed = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            GeometryReader { viewport in
+                if let source {
+                    cropCanvas(source, in: viewport.size)
+                } else if loadFailed {
+                    ContentUnavailableView("プレビューを表示できません", systemImage: "photo.badge.exclamationmark")
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(Color(nsColor: .underPageBackgroundColor))
+            Divider()
+            Text("画像の上をドラッグして、残したい範囲を選択")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity).padding(12)
+        }
+        .task(id: item.id) {
+            do {
+                let images = try await PreviewDecoder.shared.load(url: item.url, info: item.info, result: nil, fullResolution: false)
+                try Task.checkCancellation()
+                source = images.original
+            } catch {
+                if !Task.isCancelled { loadFailed = true }
+            }
+        }
+    }
+
+    private func cropCanvas(_ image: CGImage, in viewport: CGSize) -> some View {
+        let width = CGFloat(item.info.width)
+        let height = CGFloat(item.info.height)
+        let factor = min(max(1, viewport.width - 32) / width, max(1, viewport.height - 32) / height)
+        let bounds = CGRect(x: (viewport.width - width * factor) / 2, y: (viewport.height - height * factor) / 2,
+                            width: width * factor, height: height * factor)
+        let selection = draft ?? item.crop
+        let crop = (try? framing.crop(in: item.info.size, selection: selection)) ?? selection.pixels(in: item.info.size)
+        let visible = CGRect(x: bounds.minX + CGFloat(crop.x) * factor, y: bounds.minY + CGFloat(crop.y) * factor,
+                             width: CGFloat(crop.width) * factor, height: CGFloat(crop.height) * factor)
+        return Canvas { context, _ in
+            context.draw(Image(decorative: image, scale: 1).interpolation(.high), in: bounds)
+            var shade = Path(bounds)
+            shade.addRect(visible)
+            context.fill(shade, with: .color(.black.opacity(0.55)), style: FillStyle(eoFill: true))
+            context.stroke(Path(visible), with: .color(.white), lineWidth: 2)
+        }
+        .accessibilityLabel("クロップ範囲")
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                if bounds.contains(value.startLocation) { draft = fromDrag(value, bounds: bounds) }
+            }
+            .onEnded { value in
+                draft = nil
+                guard bounds.contains(value.startLocation), abs(value.translation.width) >= 3,
+                      abs(value.translation.height) >= 3 else { return }
+                onChange(fromDrag(value, bounds: bounds))
+            })
+    }
+
+    private func fromDrag(_ value: DragGesture.Value, bounds: CGRect) -> CropSelection {
+        CropSelection(x1: Double((value.startLocation.x - bounds.minX) / bounds.width),
+                      y1: Double((value.startLocation.y - bounds.minY) / bounds.height),
+                      x2: Double((value.location.x - bounds.minX) / bounds.width),
+                      y2: Double((value.location.y - bounds.minY) / bounds.height))
     }
 }

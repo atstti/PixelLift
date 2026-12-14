@@ -14,10 +14,12 @@ public enum UpscaleMode: String, CaseIterable, Identifiable, Sendable {
 public struct UpscaleOptions: Sendable {
     public let scale: UpscaleScale
     public let mode: UpscaleMode
+    public let framing: FramingPlan?
 
-    public init(scale: UpscaleScale, mode: UpscaleMode) {
+    public init(scale: UpscaleScale, mode: UpscaleMode, framing: FramingPlan? = nil) {
         self.scale = scale
         self.mode = mode
+        self.framing = framing
     }
 }
 
@@ -42,7 +44,7 @@ public enum ReplicateUploadProblem: Equatable, Sendable {
 }
 
 public enum PixelLiftError: Error, Equatable, Sendable {
-    case invalidImage, sourceChanged, dimensionsTooLarge, inputTooLarge, outputTooLarge, encodingFailed
+    case invalidImage, sourceChanged, dimensionsTooLarge, invalidOutputSize, inputTooLarge, outputTooLarge, encodingFailed
     case cacheFull, cacheBusy, missingToken, invalidToken, invalidResponse, unsafeURL
     case replicateResponse(UpscaleStage), predictionOutputUnavailable
     case uploadResponse(status: Int, bytes: Int, problem: ReplicateUploadProblem)

@@ -91,6 +91,35 @@ final class ImageFilesTests: XCTestCase {
         })
     }
 
+    func testCropAndExactDimensionsApplyToImageAndExport() async throws {
+        let folder = try makeFolder()
+        let input = folder.appendingPathComponent("photo.png")
+        let croppedUpload = folder.appendingPathComponent("input.png")
+        let output = folder.appendingPathComponent("output.png")
+        try fixture(input, type: .png, width: 12, height: 8)
+        let info = try ImageFiles.inspect(input)
+        let selection = CropSelection(x1: 0.25, y1: 0.125, x2: 1, y2: 0.875)
+        var settings = FramingSettings()
+        settings.preset = .custom
+        settings.customWidth = "48"
+        settings.customHeight = "60"
+        let plan = try settings.plan(in: info.size, selection: selection, scale: .two)
+
+        try await MockUpscaleProvider().upscale(input: input, output: output,
+            options: UpscaleOptions(scale: .two, mode: .standard, framing: plan)) { _ in }
+        XCTAssertEqual(try ImageFiles.inspect(output).size, plan.output)
+        let exported = try ImageFiles.export(output, into: folder, originalName: "photo.png",
+                                              sizeSuffix: plan.filenameSuffix, format: .jpeg, quality: 0.9)
+        XCTAssertEqual(exported.lastPathComponent, "photo_48x60.jpg")
+        XCTAssertEqual(try ImageFiles.inspect(exported).size, plan.output)
+
+        try ImageFiles.prepareUpload(input, to: croppedUpload, crop: plan.crop)
+        XCTAssertEqual(try ImageFiles.inspect(croppedUpload).size, plan.crop.size)
+        try ImageFiles.finishCloudResult(output, input: PixelSize(width: 24, height: 30), scale: .two,
+                                         size: PixelSize(width: 24, height: 20))
+        XCTAssertEqual(try ImageFiles.inspect(output).size, PixelSize(width: 24, height: 20))
+    }
+
     func testLargePreviewAndResizeMemory() throws {
         let folder = try makeFolder()
         let photo = folder.appendingPathComponent("large.png")
