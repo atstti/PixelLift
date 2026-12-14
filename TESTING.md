@@ -2,7 +2,7 @@
 
 ## macOS のビルド結果
 
-GitHub Actions の macOS 15・Apple Silicon 環境で Release ビルドとオフラインテスト26件が成功しました。`codesign --verify --deep --strict` と arm64 アーキテクチャの検証も成功しました。`.app` のディスク使用量は 1,668 KiB です。メモリテストでは、3,000 × 2,000 px のプレビューと 2 倍出力について、XCTest のピーク物理メモリ指標が 339,364 kB でした。実行環境の単発サンプルです。 [macOS のビルド・テストログ](https://github.com/atstti/PixelLift/actions/runs/45009552413)
+GitHub Actions の macOS 26・Apple Silicon 環境で Release ビルドとオフラインテスト30件が成功しました。`codesign --verify --deep --strict` と arm64 アーキテクチャの検証も成功しました。`.app` のディスク使用量は 2,004 KiB です。メモリテストでは、3,000 × 2,000 px のプレビューと 2 倍出力について、XCTest のピーク物理メモリ指標が 345,574 kB でした。実行環境の単発サンプルです。 [macOS のビルド・テストログ](https://github.com/atstti/PixelLift/actions/runs/49288819935)
 
 ## Linux の検証結果
 
@@ -11,6 +11,7 @@ GitHub Actions の macOS 15・Apple Silicon 環境で Release ビルドとオフ
 | 確認対象 | 結果 |
 | --- | --- |
 | Swift Package ビルド | 成功 |
+| クロップと出力寸法 | 3 件成功。比率の固定、プリセット、カスタム寸法、サイズ上限を確認 |
 | API と URLSession のスタブテスト | 15 件成功。画像アップロードの実装、診断、応答の形式差、結果の再取得に加え、スキーマ、認証エラー、429、5xx、タイムアウト、キャンセル、送信上限、認証情報の送信先を確認 |
 | キューとキャッシュ | 5 件成功。同時実行上限、処理待ちと実行中のキャンセル、再試行、容量上限、キャッシュ削除、起動時の残留データ削除を確認 |
 | Swift ソースの構文 | アプリ・パッケージ・テストを構文解析 |
@@ -18,7 +19,7 @@ GitHub Actions の macOS 15・Apple Silicon 環境で Release ビルドとオフ
 
 ## macOS 専用テスト
 
-macOS では `swift test --package-path Packages/PixelLiftCore` で全26件を実行できます。以下の6件は macOS 専用です。
+macOS では `swift test --package-path Packages/PixelLiftCore` で全30件を実行できます。以下の7件は macOS 専用です。
 
 | テスト | 対象 |
 | --- | --- |
@@ -26,6 +27,7 @@ macOS では `swift test --package-path Packages/PixelLiftCore` で全26件を�
 | `testWebPInputAndCloudPreparation` | WebP の読み込みと送信用 PNG の生成 |
 | `testEXIFOrientationsAndMetadataRemoval` | EXIF 1〜8 の寸法、送信画像の向きと GPS 情報除去 |
 | `testMockAndSaveAllFormatsWithoutOverwriting` | Mock の実寸、PNG・JPEG・TIFF の再読込、既存ファイル保護 |
+| `testCropAndExactDimensionsApplyToImageAndExport` | クロップ済みの入力、指定寸法での処理と保存 |
 | `testDeliveryAcceptsDecodedBytesWithDifferentContentLength` | 結果を受信する際の Content-Length とデコード後の長さの差 |
 | `testLargePreviewAndResizeMemory` | 3,000 × 2,000 px の縮小表示と 24 MP 結果の書き出し、XCTest のメモリ計測 |
 

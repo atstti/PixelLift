@@ -21,7 +21,7 @@ Apple Silicon 搭載の Mac（macOS 14 以降）で試せます。リリース�
 1. `PixelLiftAI.xcodeproj` を Xcode で開きます。
 2. スキームに `PixelLiftAI`、実行先に `My Mac` を選びます。
 3. ⌘R で起動します。初期状態の Mock は API キーなしで使えます。
-4. Finder から複数の画像をドロップするか、⌘O で選択します。倍率を選び、画面下部の「未処理…件を開始」を押します。
+4. Finder から複数の画像をドロップするか、⌘O で選択します。出力サイズを選び、画面下部の「…件を処理」を押します。
 5. 完了した画像を選んで比較します。書き出し形式と保存先は ⌘, で開く設定にあります。
 
 ターミナルで Release をビルドし、アプリ本体の実容量と対象アーキテクチャを確認できます。
@@ -34,7 +34,7 @@ du -sh 'build/Build/Products/Release/PixelLift AI.app'
 lipo -archs 'build/Build/Products/Release/PixelLift AI.app/Contents/MacOS/PixelLift AI'
 ```
 
-プロジェクトの署名設定はローカル実行用のアドホック署名です。一般配布用の `.app` は Developer ID Application で署名し、公証できます。目標サイズは 500 MB 以下です。GitHub Actions で作成した Apple Silicon 用 Release ビルドのディスク使用量は 1,668 KiB でした。プレビュー版の公証は未実施です。
+プロジェクトの署名設定はローカル実行用のアドホック署名です。一般配布用の `.app` は Developer ID Application で署名し、公証できます。目標サイズは 500 MB 以下です。GitHub Actions で作成した Apple Silicon 用 Release ビルドのディスク使用量は 2,004 KiB でした。プレビュー版の公証は未実施です。
 
 ## Replicate の設定
 
